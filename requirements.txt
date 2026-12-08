@@ -1,7 +1,2 @@
 
-fastapi
-uvicorn
-customtkinter
-requests
-pydantic
-python-sat
+# O projeto usa somente bibliotecas da biblioteca padrão do Python.

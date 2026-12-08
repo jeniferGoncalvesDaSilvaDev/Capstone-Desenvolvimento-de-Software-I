@@ -1,328 +1,250 @@
-
-import json
-from datetime import date
-from fastapi import FastAPI, HTTPException  # type: ignore[import-not-found]
-from pydantic import BaseModel  # type: ignore[import-not-found]
-from pathlib import Path
-from vendas import VendaVeiculo
-from importlib import import_module
-
-buy_vehicle_api = import_module("buy-veihicle")
-
-app = FastAPI(title="Katchau - Venda de Veículos")
-
-ARQUIVO_VEICULOS = Path(__file__).with_name("cars.json")
-
-vendas = []
-compras = {buy_vehicle_api.buy_vehicle.id: buy_vehicle_api.buy_vehicle}
+import re
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable, Optional
 
 
-class VendaRequest(BaseModel):
-    cliente: str
-    veiculo: str
+VAGAS_PADRAO = 10
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+
+@dataclass
+class Movimentacao:
     placa: str
-    valor: float
-    cupom: str = ""
+    vaga: int
+    entrada: datetime
+    saida: Optional[datetime] = None
+
+    @property
+    def estacionado(self):
+        return self.saida is None
 
 
-class VeiculoRequest(BaseModel):
-    make: str
-    model: str
-    year: int
-    price: float
-    car_plate: str
-    color: str
+class Estacionamento:
+    def __init__(self, total_vagas=VAGAS_PADRAO):
+        if not isinstance(total_vagas, int) or total_vagas <= 0:
+            raise ValueError("O estacionamento deve ter pelo menos uma vaga.")
 
+        self.total_vagas = total_vagas
+        self._vagas = {numero: None for numero in range(1, total_vagas + 1)}
+        self._veiculos_estacionados = {}
+        self._movimentacoes = []
 
-class CompraRequest(BaseModel):
-    cliente: str
-    email: str
-    telefone: str
-    endereco: str
-    placa: str
-    valor: float
+    @staticmethod
+    def normalizar_placa(placa):
+        if not isinstance(placa, str):
+            raise ValueError("A placa deve ser informada como texto.")
 
+        placa_normalizada = re.sub(r"[\s-]", "", placa.strip().upper())
+        if not re.fullmatch(r"[A-Z0-9]{7}", placa_normalizada):
+            raise ValueError(
+                "Placa inválida. Informe sete caracteres alfanuméricos."
+            )
+        return placa_normalizada
 
-def carregar_veiculos():
-    with ARQUIVO_VEICULOS.open("r", encoding="utf-8") as arquivo:
-        veiculos = json.load(arquivo)
-
-    if not isinstance(veiculos, list):
-        raise ValueError("O arquivo cars.json deve conter uma lista de veículos.")
-
-    return veiculos
-
-
-def salvar_veiculos(veiculos):
-    with ARQUIVO_VEICULOS.open("w", encoding="utf-8") as arquivo:
-        json.dump(veiculos, arquivo, indent=4, ensure_ascii=False)
-
-
-def compra_para_dict(compra):
-    return {
-        "purchase_id": compra.id,
-        "client": {
-            "name": compra.client.name,
-            "email": compra.client.email,
-            "phone": compra.client.phone,
-            "address": compra.client.address
-        },
-        "car": {
-            "make": compra.car.make,
-            "model": compra.car.model,
-            "year": compra.car.year,
-            "price": compra.car.price,
-            "license_plate": compra.car.car_plate,
-            "color": compra.car.color,
-            "is_available": compra.car.status
-        },
-        "vendedor": {
-            "name": compra.vendedor.get("nome", "N/A"),
-            "cpf": compra.vendedor.get("cpf", "N/A"),
-            "phone": compra.vendedor.get("telefone", "N/A"),
-            "email": compra.vendedor.get("email", "N/A"),
-            "commission_percentage": compra.vendedor.get("percentual_comissao", "N/A"),
-            "status": compra.vendedor.get("status", "N/A")
-        },
-        "buy_date": compra.buy_date,
-        "price": compra.price,
-        "discount": compra.discount
-    }
-
-
-@app.get("/")
-def inicio():
-    return {"mensagem": "API Katchau funcionando!"}
-
-
-@app.post("/vendas")
-def registrar_venda(dados: VendaRequest):
-
-    if not dados.cliente.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Informe o nome do cliente."
+    @property
+    def vagas_livres(self):
+        return tuple(
+            numero for numero, movimentacao in self._vagas.items()
+            if movimentacao is None
         )
 
-    if not dados.veiculo.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Informe o modelo do veículo."
+    @property
+    def vagas_ocupadas(self):
+        return tuple(
+            (numero, movimentacao.placa)
+            for numero, movimentacao in self._vagas.items()
+            if movimentacao is not None
         )
 
-    if not dados.placa.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Informe a placa do veículo."
+    @property
+    def veiculos_estacionados(self):
+        return tuple(
+            self._veiculos_estacionados[placa]
+            for _, placa in self.vagas_ocupadas
         )
 
-    if dados.valor <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="O valor deve ser maior que zero."
-        )
+    @property
+    def movimentacoes(self):
+        return tuple(self._movimentacoes)
 
-    nova_venda = VendaVeiculo(
-        dados.cliente,
-        dados.veiculo,
-        dados.placa,
-        dados.valor,
-        dados.cupom
+    def registrar_entrada(self, placa):
+        placa = self.normalizar_placa(placa)
+        if placa in self._veiculos_estacionados:
+            raise ValueError(f"O veículo {placa} já está estacionado.")
+
+        vaga_livre = next(iter(self.vagas_livres), None)
+        if vaga_livre is None:
+            raise ValueError("Não há vagas disponíveis.")
+
+        movimentacao = Movimentacao(
+            placa=placa,
+            vaga=vaga_livre,
+            entrada=datetime.now().astimezone()
+        )
+        self._vagas[vaga_livre] = movimentacao
+        self._veiculos_estacionados[placa] = movimentacao
+        self._movimentacoes.append(movimentacao)
+        return movimentacao
+
+    def consultar_veiculo(self, placa):
+        placa = self.normalizar_placa(placa)
+        return self._veiculos_estacionados.get(placa)
+
+    def registrar_saida(self, placa):
+        placa = self.normalizar_placa(placa)
+        movimentacao = self._veiculos_estacionados.get(placa)
+        if movimentacao is None:
+            raise ValueError(f"O veículo {placa} não está estacionado.")
+
+        movimentacao.saida = datetime.now().astimezone()
+        self._vagas[movimentacao.vaga] = None
+        del self._veiculos_estacionados[placa]
+        return movimentacao
+
+
+def _formatar_data(data):
+    return data.strftime("%d/%m/%Y %H:%M:%S")
+
+
+def exibir_vagas(estacionamento, imprimir=print):
+    imprimir("\n--- Situação das vagas ---")
+    vagas_ocupadas = dict(
+        (numero, placa) for numero, placa in estacionamento.vagas_ocupadas
+    )
+    for numero in range(1, estacionamento.total_vagas + 1):
+        placa = vagas_ocupadas.get(numero)
+        if placa:
+            imprimir(f"Vaga {numero:02}: OCUPADA - {placa}")
+        else:
+            imprimir(f"Vaga {numero:02}: LIVRE")
+    imprimir(
+        f"Livres: {len(estacionamento.vagas_livres)} | "
+        f"Ocupadas: {len(estacionamento.vagas_ocupadas)}"
     )
 
-    vendas.append(nova_venda.to_dict())
 
-    return {
-        "mensagem": "Venda registrada com sucesso!",
-        "venda": nova_venda.to_dict()
-    }
+def exibir_estacionados(estacionamento, imprimir=print):
+    imprimir("\n--- Veículos atualmente estacionados ---")
+    if not estacionamento.veiculos_estacionados:
+        imprimir("Nenhum veículo estacionado.")
+        return
 
-
-@app.get("/vendas")
-def listar_vendas():
-    return vendas
-
-
-@app.get("/vendas/{placa}")
-def consultar_venda(placa: str):
-
-    resultado = [
-        venda for venda in vendas
-        if venda["placa"].upper() == placa.upper()
-    ]
-
-    if not resultado:
-        raise HTTPException(
-            status_code=404,
-            detail="Venda não encontrada."
+    for movimentacao in estacionamento.veiculos_estacionados:
+        imprimir(
+            f"Placa: {movimentacao.placa} | Vaga: {movimentacao.vaga:02} | "
+            f"Entrada: {_formatar_data(movimentacao.entrada)}"
         )
 
-    return resultado
 
+def exibir_historico(estacionamento, imprimir=print):
+    imprimir("\n--- Histórico de movimentações ---")
+    if not estacionamento.movimentacoes:
+        imprimir("Nenhuma movimentação registrada.")
+        return
 
-@app.get("/veiculos", tags=["Veículos"])
-def listar_veiculos():
-    return carregar_veiculos()
-
-
-@app.post("/veiculos", status_code=201, tags=["Veículos"])
-def registrar_veiculo(dados: VeiculoRequest):
-    make = dados.make.strip()
-    model = dados.model.strip()
-    plate = dados.car_plate.strip().upper()
-    color = dados.color.strip()
-
-    if not make or not model or not plate or not color:
-        raise HTTPException(
-            status_code=400,
-            detail="Preencha todos os dados do veículo."
+    for movimentacao in estacionamento.movimentacoes:
+        if movimentacao.estacionado:
+            status = "ESTACIONADO"
+            detalhes_saida = "Saída: ainda não registrada"
+        else:
+            status = "SAIU"
+            detalhes_saida = f"Saída: {_formatar_data(movimentacao.saida)}"
+        imprimir(
+            f"Placa: {movimentacao.placa} | Vaga: {movimentacao.vaga:02} | "
+            f"Entrada: {_formatar_data(movimentacao.entrada)} | "
+            f"{detalhes_saida} | Status: {status}"
         )
 
-    if dados.year <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="O ano do veículo deve ser maior que zero."
-        )
 
-    if dados.price <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="O preço deve ser maior que zero."
-        )
-
-    veiculos = carregar_veiculos()
-    if any(
-        str(veiculo.get("car_plate", "")).upper() == plate
-        for veiculo in veiculos
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="Já existe um veículo cadastrado com essa placa."
-        )
-
-    novo_veiculo = {
-        "id": max((veiculo.get("id", 0) for veiculo in veiculos), default=0) + 1,
-        "name": f"{make} {model}",
-        "make": make,
-        "model": model,
-        "year": dados.year,
-        "color": color,
-        "price": dados.price,
-        "car_plate": plate,
-        "status": True
-    }
-    veiculos.append(novo_veiculo)
-    salvar_veiculos(veiculos)
-
-    return {
-        "mensagem": "Veículo cadastrado com sucesso!",
-        "veiculo": novo_veiculo
-    }
-
-
-@app.post("/compras", status_code=201, tags=["Compras"])
-def registrar_compra(dados: CompraRequest):
-    if not all(
-        valor.strip()
-        for valor in (
-            dados.cliente,
-            dados.email,
-            dados.telefone,
-            dados.endereco,
-            dados.placa
-        )
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Preencha todos os dados obrigatórios da compra."
-        )
-
-    if dados.valor <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="O valor deve ser maior que zero."
-        )
-
-    veiculos = carregar_veiculos()
-    placa = dados.placa.strip().upper()
-    indice_veiculo = next(
-        (
-            indice for indice, veiculo in enumerate(veiculos)
-            if str(veiculo.get("car_plate", "")).upper() == placa
-        ),
-        None
+def exibir_veiculos_que_sairam(estacionamento, imprimir=print):
+    veiculos_que_sairam = tuple(
+        movimentacao for movimentacao in estacionamento.movimentacoes
+        if not movimentacao.estacionado
     )
-    if indice_veiculo is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Veículo não encontrado. Cadastre o veículo antes da compra."
+    imprimir("\n--- Veículos que já saíram ---")
+    if not veiculos_que_sairam:
+        imprimir("Nenhum veículo realizou saída.")
+        return
+
+    for movimentacao in veiculos_que_sairam:
+        imprimir(
+            f"Placa: {movimentacao.placa} | Vaga liberada: "
+            f"{movimentacao.vaga:02} | Saída: "
+            f"{_formatar_data(movimentacao.saida)}"
         )
 
-    veiculo = veiculos[indice_veiculo]
-    if not veiculo.get("status", True):
-        raise HTTPException(
-            status_code=409,
-            detail="Este veículo não está disponível para compra."
+
+def executar_menu(
+    estacionamento,
+    solicitar: Callable[[str], str] = input,
+    imprimir: Callable[[str], None] = print
+):
+    while True:
+        imprimir(
+            "\n=== PARKFLOW ===\n"
+            "1. Ver vagas\n"
+            "2. Registrar entrada de veículo\n"
+            "3. Consultar localização pela placa\n"
+            "4. Registrar saída de veículo\n"
+            "5. Listar veículos estacionados\n"
+            "6. Listar veículos que já saíram\n"
+            "7. Consultar histórico de movimentações\n"
+            "0. Encerrar"
         )
 
-    if dados.valor != float(veiculo["price"]):
-        raise HTTPException(
-            status_code=400,
-            detail="O valor pago deve ser igual ao preço do veículo."
-        )
-
-    vendedor = next(
-        (
-            item for item in buy_vehicle_api.vendedores.vendedores
-            if item.get("status", "").lower() == "ativo"
-        ),
-        None
-    )
-    if vendedor is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Cadastre um vendedor ativo antes de registrar a compra."
-        )
-
-    carro = buy_vehicle_api.Car(
-        veiculo["make"],
-        veiculo["model"],
-        veiculo["year"],
-        veiculo["price"],
-        veiculo["car_plate"],
-        veiculo["color"],
-        veiculo["status"]
-    )
-    cliente = buy_vehicle_api.Client(
-        dados.cliente.strip(),
-        dados.email.strip(),
-        dados.telefone.strip(),
-        dados.endereco.strip()
-    )
-    purchase_id = max(compras, default=0) + 1
-    nova_compra = buy_vehicle_api.BuyVeihicle(
-        client=cliente,
-        car=carro,
-        vendedor=vendedor,
-        id=purchase_id,
-        buy_date=date.today().isoformat(),
-        price=dados.valor,
-        discount=0.0
-    )
-
-    veiculo["status"] = False
-    salvar_veiculos(veiculos)
-    compras[purchase_id] = nova_compra
-
-    return {
-        "mensagem": "Compra registrada com sucesso!",
-        "compra": compra_para_dict(nova_compra)
-    }
+        try:
+            opcao = solicitar("Escolha uma opção: ").strip()
+            if opcao == "0":
+                imprimir("Sistema encerrado.")
+                return
+            if opcao == "1":
+                exibir_vagas(estacionamento, imprimir)
+            elif opcao == "2":
+                placa = solicitar("Placa do veículo: ")
+                movimentacao = estacionamento.registrar_entrada(placa)
+                imprimir(
+                    f"Entrada registrada: {movimentacao.placa} estacionado "
+                    f"na vaga {movimentacao.vaga:02}."
+                )
+            elif opcao == "3":
+                placa = solicitar("Placa do veículo: ")
+                movimentacao = estacionamento.consultar_veiculo(placa)
+                if movimentacao is None:
+                    imprimir("Veículo não encontrado no estacionamento.")
+                else:
+                    imprimir(
+                        f"Veículo {movimentacao.placa} está na vaga "
+                        f"{movimentacao.vaga:02}."
+                    )
+            elif opcao == "4":
+                placa = solicitar("Placa do veículo: ")
+                movimentacao = estacionamento.registrar_saida(placa)
+                imprimir(
+                    f"Saída registrada para {movimentacao.placa}. "
+                    f"A vaga {movimentacao.vaga:02} foi liberada."
+                )
+            elif opcao == "5":
+                exibir_estacionados(estacionamento, imprimir)
+            elif opcao == "6":
+                exibir_veiculos_que_sairam(estacionamento, imprimir)
+            elif opcao == "7":
+                exibir_historico(estacionamento, imprimir)
+            else:
+                imprimir("Opção inválida. Escolha uma opção do menu.")
+        except ValueError as erro:
+            imprimir(f"Operação não realizada: {erro}")
+        except (EOFError, KeyboardInterrupt):
+            imprimir("\nSistema encerrado.")
+            return
 
 
-@app.get("/purchase/{purchase_id}", tags=["Compras"])
-def consultar_compra(purchase_id: int):
-    compra = compras.get(purchase_id)
-    if compra is None:
-        raise HTTPException(status_code=404, detail="Compra não encontrada.")
-    return compra_para_dict(compra)
+def main():
+    executar_menu(Estacionamento())
+
+
+if __name__ == "__main__":
+    main()
