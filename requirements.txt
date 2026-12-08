@@ -1,2 +1,2 @@
-
-# O projeto usa somente bibliotecas da biblioteca padrão do Python.
+# A aplicação de terminal usa a biblioteca padrão; Flask é usado por clientes_api.py.
+Flask==3.1.3
